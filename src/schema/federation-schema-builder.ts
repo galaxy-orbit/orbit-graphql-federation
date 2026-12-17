@@ -3,9 +3,11 @@ import {
   GraphQLSchema,
   GraphQLObjectType,
   GraphQLString,
+  GraphQLScalarType,
   GraphQLNonNull,
   GraphQLList,
   GraphQLUnionType,
+  Kind,
   printSchema,
 } from 'graphql';
 import { SchemaBuilder } from '@galaxy-stack/orbit-graphql';
@@ -25,11 +27,77 @@ export interface FederationSchemaOptions {
   orphanedTypes?: any[];
 }
 
+/** Convert a GraphQL AST literal to a plain JavaScript value (for the _Any scalar). */
+function astToValue(node: any): any {
+  if (!node) return null;
+  switch (node.kind) {
+    case Kind.STRING:
+    case Kind.BOOLEAN:
+      return node.value;
+    case Kind.INT:
+      return Number.parseInt(node.value, 10);
+    case Kind.FLOAT:
+      return Number.parseFloat(node.value);
+    case Kind.NULL:
+      return null;
+    case Kind.ENUM:
+      return node.value;
+    case Kind.LIST:
+      return node.values.map(astToValue);
+    case Kind.OBJECT: {
+      const value: Record<string, any> = {};
+      for (const field of node.fields) value[field.name.value] = astToValue(field.value);
+      return value;
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Federation `_Any` scalar: representations may arrive either as JSON strings
+ * (the classic gateway form) or as inline/input objects.
+ */
+export const GraphQLAny = new GraphQLScalarType({
+  name: '_Any',
+  description: 'Federation representation scalar (JSON value or JSON string)',
+  serialize(value: any): any {
+    return value;
+  },
+  parseValue(value: any): any {
+    if (typeof value === 'string') {
+      try {
+        return JSON.parse(value);
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  },
+  parseLiteral(ast: any): any {
+    const value = astToValue(ast);
+    if (typeof value === 'string') {
+      try {
+        return JSON.parse(value);
+      } catch {
+        return value;
+      }
+    }
+    return value;
+  },
+});
+
 export class FederationSchemaBuilder extends SchemaBuilder {
   private entityTypes: Map<string, GraphQLObjectType> = new Map();
   private referenceResolvers: Map<string, Function> = new Map();
 
+  /** Build the federated subgraph schema. Additional resolvers may be passed inline. */
   buildSubgraphSchema(options: FederationSchemaOptions = {}): GraphQLSchema {
+    for (const resolver of options.resolvers || []) {
+      if (!resolver) continue;
+      const instance = typeof resolver === 'function' ? new resolver() : resolver;
+      this.addResolver(instance);
+    }
     const schema = this.build();
     return this.addFederationTypes(schema);
   }
@@ -39,7 +107,6 @@ export class FederationSchemaBuilder extends SchemaBuilder {
     const mutationType = schema.getMutationType();
     const subscriptionType = schema.getSubscriptionType();
 
-    const _Any = GraphQLString;
 
     // The SDL must describe the FEDERATED schema (including _service and
     // _entities themselves) — printing the caller's schema misses them and
@@ -95,14 +162,19 @@ export class FederationSchemaBuilder extends SchemaBuilder {
         type: new GraphQLNonNull(new GraphQLList(_Entity)),
         args: {
           representations: {
-            type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))),
+            type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLAny))),
           },
         },
         resolve: async (_: any, { representations }: any) => {
           return Promise.all(
-            representations.map(async (rep: any) => {
-              const parsed = typeof rep === 'string' ? JSON.parse(rep) : rep;
-              const typename = parsed.__typename;
+            (representations || []).map(async (rep: any) => {
+              let parsed: any;
+              try {
+                parsed = typeof rep === 'string' ? JSON.parse(rep) : rep;
+              } catch {
+                return null;
+              }
+              const typename = parsed?.__typename;
               const resolver = this.referenceResolvers.get(typename);
               if (resolver) {
                 const resolved = await resolver(parsed);
@@ -134,7 +206,7 @@ export class FederationSchemaBuilder extends SchemaBuilder {
     return federatedSchemaRef;
   }
 
-  private generateFederatedSDL(schema: GraphQLSchema): string {
+  generateFederatedSDL(schema: GraphQLSchema): string {
     let sdl = printSchema(schema);
 
     sdl = `
